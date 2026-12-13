@@ -59,13 +59,27 @@ function decodeSegment(s: string): string {
 }
 
 export async function getNorma(tipo: string, numero: string): Promise<Norma | null> {
-  const { rows } = await pool.query(
-    `SELECT id_norma, tipo, numero, titulo, organismo, derogado, fecha_publicacion, law_dir,
-            nombres_uso_comun
-       FROM norma WHERE tipo = $1 AND numero = $2 LIMIT 1`,
-    [decodeSegment(tipo), decodeSegment(numero)],
-  )
-  return rows[0] ? toNorma(rows[0]) : null
+  const params = [decodeSegment(tipo), decodeSegment(numero)]
+  try {
+    const { rows } = await pool.query(
+      `SELECT id_norma, tipo, numero, titulo, organismo, derogado, fecha_publicacion, law_dir,
+              nombres_uso_comun
+         FROM norma WHERE tipo = $1 AND numero = $2 LIMIT 1`,
+      params,
+    )
+    return rows[0] ? toNorma(rows[0]) : null
+  } catch (e) {
+    if (!isMissingSchema(e)) throw e
+    // Same forward-migration tolerance as getAvisos/getRefundido: this column
+    // can lag its own migration, and the alternative is a 500 on every page
+    // that resolves a norma by key in the window between the two deploys.
+    const { rows } = await pool.query(
+      `SELECT id_norma, tipo, numero, titulo, organismo, derogado, fecha_publicacion, law_dir
+         FROM norma WHERE tipo = $1 AND numero = $2 LIMIT 1`,
+      params,
+    )
+    return rows[0] ? toNorma(rows[0]) : null
+  }
 }
 
 /** Every norma sharing a (tipo, numero) key, most-reformed first (tie → lowest
@@ -230,13 +244,26 @@ export async function getArticlesAsOf(idNorma: number, fecha: string): Promise<A
  *  normas that have their own law_dir + texto.md in historial.
  */
 export async function getNormaById(idNorma: number): Promise<Norma | null> {
-  const { rows } = await pool.query(
-    `SELECT id_norma, tipo, numero, titulo, organismo, derogado, fecha_publicacion, law_dir,
-            nombres_uso_comun
-       FROM norma WHERE id_norma = $1 LIMIT 1`,
-    [idNorma],
-  )
-  return rows[0] ? toNorma(rows[0]) : null
+  try {
+    const { rows } = await pool.query(
+      `SELECT id_norma, tipo, numero, titulo, organismo, derogado, fecha_publicacion, law_dir,
+              nombres_uso_comun
+         FROM norma WHERE id_norma = $1 LIMIT 1`,
+      [idNorma],
+    )
+    return rows[0] ? toNorma(rows[0]) : null
+  } catch (e) {
+    if (!isMissingSchema(e)) throw e
+    // See getNorma: this is THE canonical-route lookup — every /norma/{id}
+    // page depends on it, so it must not 500 the whole corpus while a
+    // migration adding this column is still rolling out.
+    const { rows } = await pool.query(
+      `SELECT id_norma, tipo, numero, titulo, organismo, derogado, fecha_publicacion, law_dir
+         FROM norma WHERE id_norma = $1 LIMIT 1`,
+      [idNorma],
+    )
+    return rows[0] ? toNorma(rows[0]) : null
+  }
 }
 
 /** Last resort for a URL that missed as {tipo}/{numero}, covering the two ways
@@ -256,16 +283,32 @@ export async function getNormaById(idNorma: number): Promise<Norma | null> {
  */
 export async function resolveAlias(numero: string): Promise<Norma | null> {
   if (!/^\d+$/.test(numero)) return null
-  const { rows } = await pool.query(
-    `SELECT id_norma, tipo, numero, titulo, organismo, derogado, fecha_publicacion, law_dir,
-            nombres_uso_comun
-       FROM norma WHERE numero = $1 LIMIT 2`,
-    [numero],
-  )
+  const rows = await queryAliasRows(numero)
   if (rows.length === 1) return toNorma(rows[0])
   if (rows.length > 1) return null // ambiguous across tipos — don't guess
   const id = Number(numero)
   return Number.isSafeInteger(id) ? getNormaById(id) : null
+}
+
+async function queryAliasRows(numero: string): Promise<Record<string, any>[]> {
+  try {
+    const { rows } = await pool.query(
+      `SELECT id_norma, tipo, numero, titulo, organismo, derogado, fecha_publicacion, law_dir,
+              nombres_uso_comun
+         FROM norma WHERE numero = $1 LIMIT 2`,
+      [numero],
+    )
+    return rows
+  } catch (e) {
+    if (!isMissingSchema(e)) throw e
+    // See getNorma.
+    const { rows } = await pool.query(
+      `SELECT id_norma, tipo, numero, titulo, organismo, derogado, fecha_publicacion, law_dir
+         FROM norma WHERE numero = $1 LIMIT 2`,
+      [numero],
+    )
+    return rows
+  }
 }
 
 export interface ModLink {
