@@ -330,8 +330,10 @@ export interface RefundidoLink {
 const EMPTY_AVISOS: Avisos = { observaciones: [], dobleArticulado: false, refundidoPor: '' }
 
 /** Postgres codes for "that column/table isn't there". 42703 undefined_column,
- *  42P01 undefined_table. */
-function isMissingSchema(e: unknown): boolean {
+ *  42P01 undefined_table. Exported so other modules selecting the same
+ *  lagging columns (e.g. lib/efectos.ts's `nombres_uso_comun` join) can
+ *  degrade the same way instead of 500ing. */
+export function isMissingSchema(e: unknown): boolean {
   const code = (e as { code?: string } | null)?.code
   return code === '42703' || code === '42P01'
 }
