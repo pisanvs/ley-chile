@@ -1,6 +1,6 @@
 import { pool } from './db'
 import { align, type Segment } from './diff'
-import { getArticlesAsOf } from './norma'
+import { getArticlesAsOf, isMissingSchema } from './norma'
 
 /** One changed article inside a target law, with the text before and after the
  *  modificatoria took effect. The redline is computed client-side from these
@@ -43,6 +43,29 @@ function toSegment(a: { slug: string; label: string; rawHeading: string; body: s
   return { label: a.label, slug: a.slug, rawHeading: a.rawHeading, body: a.body }
 }
 
+/** `n.nombres_uso_comun` (see lib/norma.ts's getNorma) can lag its own
+ *  migration in production. Same tolerance: retry without the column and
+ *  degrade `nombresUsoComun` to `[]` rather than 500ing every /guia and
+ *  /cambios page, which both call getEfectos. */
+async function queryCausedRows(modifierId: number): Promise<Record<string, any>[]> {
+  const base = `SELECT v.id_norma AS target_id, v.desde, n.tipo, n.numero, n.titulo,%EXTRA%
+            (SELECT max(p.desde) FROM version p
+              WHERE p.id_norma = v.id_norma AND p.desde < v.desde) AS prev_desde
+       FROM version v
+       JOIN norma n ON n.id_norma = v.id_norma
+      WHERE v.causa_id = $1 AND v.id_norma <> $1
+      ORDER BY v.desde DESC, v.id_norma
+      LIMIT ${MAX_TARGETS + 1}`
+  try {
+    const { rows } = await pool.query(base.replace('%EXTRA%', ' n.nombres_uso_comun,'), [modifierId])
+    return rows
+  } catch (e) {
+    if (!isMissingSchema(e)) throw e
+    const { rows } = await pool.query(base.replace('%EXTRA%', ''), [modifierId])
+    return rows
+  }
+}
+
 /** What a modificatoria changed, law by law.
  *
  *  Backed by `version.causa_id`, NOT the `modificacion` table: the latter holds
@@ -59,18 +82,7 @@ export async function getEfectos(
 ): Promise<{ efectos: Efecto[]; truncated: boolean }> {
   // Target versions caused by this law (its own versions excluded: a law's
   // first version is "caused" by itself and is not an effect on another norma).
-  const { rows: caused } = await pool.query(
-    `SELECT v.id_norma AS target_id, v.desde,
-            n.tipo, n.numero, n.titulo, n.nombres_uso_comun,
-            (SELECT max(p.desde) FROM version p
-              WHERE p.id_norma = v.id_norma AND p.desde < v.desde) AS prev_desde
-       FROM version v
-       JOIN norma n ON n.id_norma = v.id_norma
-      WHERE v.causa_id = $1 AND v.id_norma <> $1
-      ORDER BY v.desde DESC, v.id_norma
-      LIMIT ${MAX_TARGETS + 1}`,
-    [modifierId],
-  )
+  const caused = await queryCausedRows(modifierId)
 
   const truncated = caused.length > MAX_TARGETS
   const rows = caused.slice(0, MAX_TARGETS)
