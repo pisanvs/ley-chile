@@ -71,14 +71,26 @@ MAX_RETRIES = 3            # in-worker retries for transient server errors
 # HTML reference extraction
 # ---------------------------------------------------------------------------
 
+_MOD_SECTION_RE = re.compile(
+    r'<span\s+class=["\']n["\'][^>]*>.*?</span>',
+    re.IGNORECASE | re.DOTALL,
+)
+
 _HREF_RE = re.compile(
-    r'href=["\'](?:/Navegar\?|navegar\?)idNorma=(\d+)(?:&amp;|&)idParte=\d+(?:&amp;|&)idVersion=([^"\'&]+)',
+    r'href=["\'](?:https?://[^"\']*?/|/)?(?:leychile/)?navegar\?idNorma=(\d+)(?:&amp;|&)idParte=\d+(?:&amp;|&)idVersion=([^"\'&]+)',
     re.IGNORECASE,
 )
 
 
-def _extract_edges_from_html(html_items: list) -> list[dict]:
-    """Walk html item tree; return deduplicated [{idNorma, fecha}] edges."""
+def _extract_edges_from_html(
+    html_items: list,
+    self_id_norma: int | None = None,
+) -> list[dict]:
+    """Walk html item tree; return deduplicated [{idNorma, fecha}] edges.
+
+    Only links inside modification-metadata sections (<span class="n">...</span>)
+    are extracted so body-text links in modifying laws do not produce inverted edges.
+    """
     edges: dict[int, str] = {}
 
     def _walk(items):
@@ -87,12 +99,15 @@ def _extract_edges_from_html(html_items: list) -> list[dict]:
                 continue
             t = item.get("t", "")
             if t:
-                for m in _HREF_RE.finditer(t):
-                    id_ref = int(m.group(1))
-                    fecha = m.group(2).strip()
-                    # keep first-seen fecha for each modifier idNorma
-                    if id_ref not in edges:
-                        edges[id_ref] = fecha
+                for sec in _MOD_SECTION_RE.finditer(t):
+                    for m in _HREF_RE.finditer(sec.group(0)):
+                        id_ref = int(m.group(1))
+                        if self_id_norma is not None and id_ref == self_id_norma:
+                            continue
+                        fecha = m.group(2).strip()
+                        # keep first-seen fecha for each modifier idNorma
+                        if id_ref not in edges:
+                            edges[id_ref] = fecha
             children = item.get("h", [])
             if children:
                 _walk(children)
@@ -184,7 +199,9 @@ def parse_node(id_norma: int, data: dict, existing_node: dict | None = None) -> 
             "fechaPublicacion": meta.get("fecha_publicacion", ""),
             "fechaPromulgacion": meta.get("fecha_promulgacion", ""),
             "vigencias": meta.get("vigencias", []),
-            "modificadaPor_edges": _extract_edges_from_html(data.get("html", [])),
+            "modificadaPor_edges": _extract_edges_from_html(
+                data.get("html", []), self_id_norma=id_norma
+            ),
         }
     )
     if boletin is not None:
