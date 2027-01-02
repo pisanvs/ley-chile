@@ -49,12 +49,23 @@ logging.basicConfig(
 log = logging.getLogger(__name__)
 
 BCN_SPARQL = "https://datos.bcn.cl/sparql"
+LEYCHILE_NORMA_URL = "https://nuevo.leychile.cl/servicios/Navegar/get_norma_json"
+LEYCHILE_HEADERS = {
+    "User-Agent": (
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+        "(KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+    ),
+    "Accept": "application/json, text/javascript, */*; q=0.01",
+    "Accept-Language": "es-CL,es;q=0.9,en;q=0.8",
+    "X-Requested-With": "XMLHttpRequest",
+}
 CATALOG_FILE = "catalog.json"
 # Refresh the catalog daily.  Chilean normas are published ~daily, and the BCN
 # SPARQL fetch is keyset-paginated (cheap on the tail — it only pulls codes
 # beyond last_code), so a daily re-query is safe and keeps ingest current.
 CATALOG_MAX_AGE_DAYS = 1
 SPARQL_PAGE_SIZE = 500
+PROBE_MAX_CONSECUTIVE_MISSES = 200
 LOG_EVERY = 2000
 CHECKPOINT_EVERY_PAGES = 10  # ~5000 entries per checkpoint
 
@@ -123,9 +134,128 @@ def _parse_tipo(tipo_uri: str) -> str:
     return tipo_slug(fragment) or "otras"
 
 
-def fetch_catalog(data_root: Path, resume_state: dict | None = None) -> list[dict]:
+def probe_leychile_tail(
+    start_id: int,
+    max_consecutive_misses: int = PROBE_MAX_CONSECUTIVE_MISSES,
+    max_probes: int | None = None,
+    session: requests.Session | None = None,
+    request_delay: float = 0.0,
+) -> list[dict]:
+    """Probe LeyChile get_norma_json sequentially from start_id for norms beyond SPARQL.
+
+    Stops after max_consecutive_misses consecutive permanent misses (HTTP 404/500
+    or responses without metadatos), or after max_probes attempts if set.
+    Transient network/rate-limit errors are retried briefly and stop probing
+    cleanly without advancing consecutive_misses.
     """
-    Paginate through BCN SPARQL to collect ALL norma types.
+    if start_id <= 0 or max_consecutive_misses <= 0:
+        return []
+
+    own_session = session is None
+    sess = session or requests.Session()
+    discovered: list[dict] = []
+    consecutive_misses = 0
+    probed = 0
+    id_norma = start_id
+
+    try:
+        while consecutive_misses < max_consecutive_misses:
+            if max_probes is not None and probed >= max_probes:
+                break
+            probed += 1
+
+            resp = None
+            transient_failed = False
+            for attempt in range(3):
+                try:
+                    resp = sess.get(
+                        LEYCHILE_NORMA_URL,
+                        params={
+                            "idNorma": id_norma,
+                            "idVersion": "",
+                            "idLey": "",
+                            "tipoVersion": "",
+                            "cve": "",
+                            "agrupa_partes": "1",
+                            "r": "",
+                        },
+                        headers={
+                            **LEYCHILE_HEADERS,
+                            "Referer": f"https://www.leychile.cl/Navegar?idNorma={id_norma}",
+                        },
+                        timeout=30,
+                    )
+                    if resp.status_code in (429, 502, 503, 504):
+                        if attempt < 2:
+                            time.sleep(2 ** attempt)
+                            continue
+                        transient_failed = True
+                    break
+                except requests.RequestException as exc:
+                    log.warning("LeyChile probe failed for idNorma=%d: %s", id_norma, exc)
+                    if attempt < 2:
+                        time.sleep(2 ** attempt)
+                        continue
+                    transient_failed = True
+                    break
+
+            if transient_failed or resp is None:
+                log.warning(
+                    "Stopping LeyChile tail probe at idNorma=%d after transient errors",
+                    id_norma,
+                )
+                break
+
+            if resp.status_code == 200:
+                try:
+                    data = resp.json()
+                except ValueError:
+                    data = None
+                meta = data.get("metadatos") if isinstance(data, dict) else None
+                if isinstance(meta, dict):
+                    tipos_numeros = meta.get("tipos_numeros") or []
+                    tipo_abr = (
+                        (tipos_numeros[0].get("abreviacion") or "")
+                        if tipos_numeros
+                        else ""
+                    )
+                    tipo = tipo_slug(tipo_abr) or "otras"
+                    fecha_raw = meta.get("fecha_publicacion") or ""
+                    fecha = fecha_raw[:10] if fecha_raw else ""
+                    discovered.append(
+                        {
+                            "idNorma": id_norma,
+                            "tipo": tipo,
+                            "fechaPublicacion": fecha,
+                        }
+                    )
+                    consecutive_misses = 0
+                else:
+                    consecutive_misses += 1
+            else:
+                consecutive_misses += 1
+
+            id_norma += 1
+            if request_delay > 0:
+                time.sleep(request_delay)
+    finally:
+        if own_session:
+            sess.close()
+
+    return discovered
+
+
+def fetch_catalog(
+    data_root: Path,
+    resume_state: dict | None = None,
+    *,
+    probe_tail: bool = True,
+    max_consecutive_misses: int = PROBE_MAX_CONSECUTIVE_MISSES,
+) -> list[dict]:
+    """
+    Paginate through BCN SPARQL to collect ALL norma types, then optionally
+    probe LeyChile get_norma_json beyond last_code to catch norms missing from
+    a stalled SPARQL endpoint.
     Uses keyset pagination (FILTER code > last_code) to avoid Virtuoso timeouts.
 
     Checkpoints partial state to catalog.json every CHECKPOINT_EVERY_PAGES pages
@@ -198,6 +328,24 @@ def fetch_catalog(data_root: Path, resume_state: dict | None = None) -> list[dic
             break  # last page
 
         time.sleep(1.0)  # respect the endpoint's rate limit
+
+    if probe_tail and last_code > 0:
+        log.info(
+            "Probing LeyChile get_norma_json tail from idNorma=%d (max_misses=%d) ...",
+            last_code + 1, max_consecutive_misses,
+        )
+        tail_entries = probe_leychile_tail(
+            last_code + 1,
+            max_consecutive_misses=max_consecutive_misses,
+        )
+        added = 0
+        for entry in tail_entries:
+            id_norma = int(entry["idNorma"])
+            if id_norma not in seen:
+                seen[id_norma] = entry
+                added += 1
+        if added:
+            log.info("LeyChile tail probe discovered %d new normas beyond SPARQL", added)
 
     catalog = sorted(seen.values(), key=lambda e: e["idNorma"])
     log.info("Catalog complete: %d normas", len(catalog))
@@ -312,6 +460,17 @@ def main() -> None:
         metavar="PATH",
         help="Override DATA_ROOT (default: auto-detect via detect_data_root()).",
     )
+    parser.add_argument(
+        "--no-probe",
+        action="store_true",
+        help="Disable LeyChile get_norma_json tail probing after SPARQL.",
+    )
+    parser.add_argument(
+        "--max-consecutive-misses",
+        type=int,
+        default=PROBE_MAX_CONSECUTIVE_MISSES,
+        help="Stop tail probing after this many consecutive missing idNormas.",
+    )
     args = parser.parse_args()
 
     data_root = Path(args.data_root).resolve() if args.data_root else detect_data_root()
@@ -339,7 +498,12 @@ def main() -> None:
         log.info("catalog.json is %.1f days old — refreshing ...", age)
 
     resume_state = None if args.force else state
-    catalog = fetch_catalog(data_root, resume_state=resume_state)
+    catalog = fetch_catalog(
+        data_root,
+        resume_state=resume_state,
+        probe_tail=not args.no_probe,
+        max_consecutive_misses=args.max_consecutive_misses,
+    )
     if not catalog:
         log.error("SPARQL returned no results — aborting")
         sys.exit(1)
